@@ -60,7 +60,8 @@ pub use pairing::{
 };
 pub use session::gesture::{
     CaptureChannelSlot, CaptureError, CaptureHost, CaptureSessionFailure, CaptureSessionOutcome,
-    CaptureSessionStop, CapturedInput, PendingCaptureRestore, run_capture_session,
+    CaptureSessionStop, CapturedInput, PendingCaptureRestore, PointerPositionSource,
+    run_capture_session, set_pointer_position_source,
 };
 pub use session::host_switch::{
     FollowerLink, FollowerRelease, HELD_KEY_RELEASE_TIMEOUT, HostSwitchError, HostSwitchFollowUp,

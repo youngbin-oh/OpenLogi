@@ -903,3 +903,143 @@ fn raw_wheel_that_cannot_be_attributed_or_scaled_is_dropped() {
     );
     assert_eq!(held_wheel(&mut rx), []);
 }
+
+/// A hold on a control armed without raw XY, held long enough to swipe.
+fn motionless_hold(
+    cid: u16,
+    gesture_cids: &[u16],
+    gesture_buttons: &[(u16, ButtonId)],
+    tx: &mpsc::UnboundedSender<CapturedInput>,
+) -> CaptureAccum {
+    let mut acc = CaptureAccum::default();
+    acc.set_motionless_cids(vec![cid]);
+    acc.on_event(
+        RawControlEvent::DivertedButtons([cid, 0, 0, 0]),
+        gesture_cids,
+        &[],
+        gesture_buttons,
+        &[],
+        tx,
+    );
+    acc.backdate_hold_for_test();
+    acc
+}
+
+#[test]
+fn a_control_without_raw_xy_swipes_by_cursor_travel() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut acc = motionless_hold(reprog_controls::GESTURE_BUTTON_CID, GESTURE, &[], &tx);
+    assert!(acc.wants_pointer_travel());
+    // The first reading only anchors the hold, wherever the cursor is.
+    acc.on_pointer_position((900.0, 400.0), &tx);
+    acc.on_pointer_position((860.5, 402.0), &tx);
+    acc.on_pointer_position((780.0, 405.0), &tx);
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Left
+        ))
+    );
+    assert!(
+        next_gesture(&mut rx).is_err(),
+        "a hold that swiped must not also click"
+    );
+    assert!(!acc.wants_pointer_travel(), "the release ends the hold");
+}
+
+#[test]
+fn a_control_without_raw_xy_still_clicks_when_the_cursor_rests() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut acc = motionless_hold(reprog_controls::GESTURE_BUTTON_CID, GESTURE, &[], &tx);
+    acc.on_pointer_position((100.0, 100.0), &tx);
+    acc.on_pointer_position((100.4, 99.7), &tx);
+    acc.on_pointer_position((103.0, 101.0), &tx);
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Click
+        ))
+    );
+}
+
+#[test]
+fn cursor_travel_is_summed_across_fractional_readings() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut acc = motionless_hold(reprog_controls::GESTURE_BUTTON_CID, GESTURE, &[], &tx);
+    // 200 readings of 0.4 units each: none moves a whole unit by itself.
+    for step in 0..=200 {
+        acc.on_pointer_position((0.0, f64::from(step) * 0.4), &tx);
+    }
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Down
+        ))
+    );
+}
+
+#[test]
+fn a_mode_shift_button_without_raw_xy_swipes_by_cursor_travel() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let buttons = &[(0x00c4, ButtonId::DpiToggle)];
+    let mut acc = motionless_hold(0x00c4, &[], buttons, &tx);
+    acc.on_pointer_position((0.0, 0.0), &tx);
+    acc.on_pointer_position((4.0, -130.0), &tx);
+    acc.on_event(
+        RawControlEvent::DivertedButtons([0; 4]),
+        &[],
+        &[],
+        buttons,
+        &[],
+        &tx,
+    );
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::DpiToggle,
+            GestureDirection::Up
+        ))
+    );
+    assert!(next_gesture(&mut rx).is_err());
+}
+
+#[test]
+fn cursor_travel_is_ignored_for_a_raw_xy_control_and_outside_a_hold() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // Not named motionless: the control reports its own raw XY.
+    let mut acc = CaptureAccum::default();
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    acc.backdate_hold_for_test();
+    assert!(!acc.wants_pointer_travel());
+    acc.on_pointer_position((0.0, 0.0), &tx);
+    acc.on_pointer_position((300.0, 0.0), &tx);
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Click
+        ))
+    );
+    // Idle: a reading with nothing held does nothing.
+    let mut idle = CaptureAccum::default();
+    idle.set_motionless_cids(vec![reprog_controls::GESTURE_BUTTON_CID]);
+    idle.on_pointer_position((0.0, 0.0), &tx);
+    idle.on_pointer_position((300.0, 0.0), &tx);
+    assert!(next_gesture(&mut rx).is_err());
+}
+
+#[test]
+fn a_reset_keeps_the_controls_named_motionless() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut acc = motionless_hold(reprog_controls::GESTURE_BUTTON_CID, GESTURE, &[], &tx);
+    acc.reset();
+    assert!(!acc.wants_pointer_travel(), "the hold is forgotten");
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    assert!(acc.wants_pointer_travel(), "the arming is not");
+}

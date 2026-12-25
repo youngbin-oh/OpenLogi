@@ -40,6 +40,10 @@ enum HoldState {
         /// panel a contact jump (see
         /// [`crate::reprog_controls::HAPTIC_PANEL_CID`]).
         skip_first_raw_xy: bool,
+        /// Where the OS cursor was when its travel was last read for this
+        /// hold. Used only for a control without raw XY (see
+        /// [`super::pointer_travel`]); `None` until the first reading.
+        pointer_anchor: Option<(f64, f64)>,
     },
 }
 
@@ -53,6 +57,7 @@ fn begin_hold(cid: u16, button: ButtonId, overlap: bool, skip_first_raw_xy: bool
         swipe,
         overlap,
         skip_first_raw_xy,
+        pointer_anchor: None,
     }
 }
 
@@ -72,6 +77,10 @@ pub(super) struct CaptureAccum {
     /// Diverted standard-button and wheel-hold CIDs held in the last event,
     /// in press order.
     buttons_down: Vec<u16>,
+    /// Gesture-mode controls armed without raw XY. A hold on one reads its
+    /// swipe travel from the OS cursor instead (see
+    /// [`super::pointer_travel`]).
+    motionless_cids: Vec<u16>,
 }
 
 #[cfg(test)]
@@ -146,6 +155,7 @@ impl CaptureAccum {
                         button,
                         swipe,
                         skip_first_raw_xy,
+                        pointer_anchor,
                         ..
                     } if cids.contains(&cid) => HoldState::Holding {
                         cid,
@@ -153,6 +163,7 @@ impl CaptureAccum {
                         swipe,
                         overlap: held.len() > 1,
                         skip_first_raw_xy,
+                        pointer_anchor,
                     },
                     previous => {
                         // No holder, or the holder released: a released hold that
@@ -223,6 +234,74 @@ impl CaptureAccum {
             RawControlEvent::RawXy { dx, dy } => {
                 self.on_raw_xy(dx, dy, sink);
             }
+        }
+    }
+
+    /// Name the gesture-mode controls armed without raw XY. Survives
+    /// [`Self::reset`], because it describes the arming, not the input.
+    pub(super) fn set_motionless_cids(&mut self, cids: Vec<u16>) {
+        self.motionless_cids = cids;
+    }
+
+    /// Forget every hold and held button, as after a power cycle.
+    pub(super) fn reset(&mut self) {
+        *self = Self {
+            motionless_cids: std::mem::take(&mut self.motionless_cids),
+            ..Self::default()
+        };
+    }
+
+    /// Whether the current hold belongs to a control without raw XY, whose
+    /// swipe travel must come from the OS cursor.
+    pub(super) fn wants_pointer_travel(&self) -> bool {
+        matches!(&self.hold, HoldState::Holding { cid, .. } if self.motionless_cids.contains(cid))
+    }
+
+    /// Feed the OS cursor's position during a hold on a control without raw
+    /// XY. The first reading of a hold only anchors it; each later one
+    /// accumulates the whole-unit travel since the anchor, exactly as a
+    /// raw-XY report would, and carries the fraction over.
+    pub(super) fn on_pointer_position(
+        &mut self,
+        now: (f64, f64),
+        sink: &mpsc::UnboundedSender<CapturedInput>,
+    ) {
+        if !self.wants_pointer_travel() {
+            return;
+        }
+        let HoldState::Holding {
+            button,
+            swipe,
+            overlap,
+            pointer_anchor,
+            ..
+        } = &mut self.hold
+        else {
+            return;
+        };
+        let Some(anchor) = *pointer_anchor else {
+            *pointer_anchor = Some(now);
+            return;
+        };
+        let (dx, dy) = ((now.0 - anchor.0).trunc(), (now.1 - anchor.1).trunc());
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        *pointer_anchor = Some((anchor.0 + dx, anchor.1 + dy));
+        // As for raw XY: travel made while two armed sources are held could
+        // belong to either, so it is dropped.
+        if *overlap {
+            return;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a cursor moves a few pixels between two readings"
+        )]
+        let (dx, dy) = (dx as i32, dy as i32);
+        trace!(dx, dy, %button, "gesture travel from the cursor");
+        if let Some(direction) = swipe.accumulate(dx, dy) {
+            debug!(?direction, %button, "gesture committed from cursor travel");
+            let _ = sink.send(CapturedInput::Gesture(*button, direction));
         }
     }
 

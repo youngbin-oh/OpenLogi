@@ -26,6 +26,7 @@
 mod accum;
 mod arm;
 pub(super) mod main_wheel;
+pub(crate) mod pointer_travel;
 mod spy;
 
 use std::num::NonZeroU8;
@@ -46,6 +47,8 @@ use accum::CaptureAccum;
 pub(crate) use arm::enumerate_controls;
 use arm::{ArmedControls, ArmedThumb, ArmedThumbwheel, arm_controls};
 pub use main_wheel::MainWheelDivert;
+use pointer_travel::PointerTravelPoller;
+pub use pointer_travel::{PointerPositionSource, set_pointer_position_source};
 pub(crate) use spy::HostRestore;
 use spy::{ArmedOnboard, SpyEdges};
 pub use spy::{HostMode, OnboardTarget, SlotRoute};
@@ -260,9 +263,11 @@ struct GestureCapture {
 
 impl GestureCapture {
     fn new(armed: ArmedControls) -> Self {
+        let mut accum = CaptureAccum::default();
+        accum.set_motionless_cids(armed.motionless_cids.clone());
         Self {
             armed,
-            accum: Arc::default(),
+            accum: Arc::new(Mutex::new(accum)),
             thumb_status: Arc::new(Mutex::new(RotationStatus::Inactive)),
             spy_edges: Arc::default(),
         }
@@ -331,6 +336,11 @@ impl ArmedCapture for GestureCapture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .attach(sink.clone());
+        // Controls armed without raw XY take their swipe travel from the OS
+        // cursor, read by a poller that lives as long as this handler.
+        let travel_poller = (!armed.motionless_cids.is_empty())
+            .then(|| PointerTravelPoller::spawn(&accum, sink.clone()))
+            .flatten();
         move |msg| {
             if let Some((spy_index, captured)) = &spy
                 && let Some(mask) = spy::decode_mask(msg, device_index, *spy_index)
@@ -355,6 +365,17 @@ impl ArmedCapture for GestureCapture {
                     &button_set,
                     &sink,
                 );
+                if let Some(poller) = &travel_poller
+                    && acc.wants_pointer_travel()
+                {
+                    // Anchor the hold where the cursor is now, before the
+                    // poller's first reading, so no travel is lost to it.
+                    if let Some(now) = pointer_travel::position() {
+                        acc.on_pointer_position(now, &sink);
+                    }
+                    drop(acc);
+                    poller.wake();
+                }
                 return;
             }
             if let Some(idx) = reprog_index
@@ -405,7 +426,10 @@ impl ArmedCapture for GestureCapture {
     }
 
     fn reset_input_state(&self) {
-        *self.accum.lock().unwrap_or_else(PoisonError::into_inner) = CaptureAccum::default();
+        self.accum
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
         // A power cycle ends any roll in progress; carrying it over would
         // swallow the first tap after the reconnect.
         *self

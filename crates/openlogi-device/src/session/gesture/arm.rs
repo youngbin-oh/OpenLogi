@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use super::CaptureSpec;
 use super::main_wheel::{self, ArmedMainWheel, MainWheelDivert};
+use super::pointer_travel;
 use super::spy::{self, ArmedOnboard};
 use crate::reprog_controls::{self, ReprogControlsV4};
 use crate::session::capture::{ReportingChangeStream, open_device, subscribe_reporting_changes};
@@ -41,9 +42,15 @@ pub(super) struct ArmedControls {
     /// it, and plainly otherwise, so a source that cannot report a swipe
     /// still delivers its click.
     pub(super) gesture_cids: Vec<u16>,
-    /// Raw-XY-capable additional CIDs diverted as gesture sources (side
-    /// buttons on supported desktops and a gesture-mode DPI/ModeShift button).
+    /// Additional CIDs diverted as gesture sources (side buttons on supported
+    /// desktops and a gesture-mode DPI/ModeShift button): with raw-XY
+    /// reporting where the control offers it, otherwise listed in
+    /// [`Self::motionless_cids`] too.
     pub(super) gesture_button_cids: Vec<(u16, ButtonId)>,
+    /// The members of `gesture_cids` and `gesture_button_cids` diverted
+    /// without raw XY while the process can read the OS cursor: their swipe
+    /// travel comes from the cursor (see [`super::pointer_travel`]).
+    pub(super) motionless_cids: Vec<u16>,
     /// DPI/ModeShift CIDs diverted as plain buttons when gesture mode is off.
     pub(super) dpi_cids: Vec<u16>,
     /// Standard-button CIDs diverted per the session's [`CaptureSpec`], with
@@ -312,6 +319,13 @@ pub(super) async fn arm_controls_into(
             // accumulator as a hold, which ends as the map's `Click`.
             let divert = if control.supports_raw_xy() {
                 PointerDivert::RawXy
+            } else if pointer_travel::available() {
+                info!(
+                    cid = format_args!("{cid:#06x}"),
+                    "gesture source reports no raw XY — its swipes follow the cursor"
+                );
+                armed.motionless_cids.push(cid);
+                PointerDivert::Plain
             } else {
                 info!(
                     cid = format_args!("{cid:#06x}"),
@@ -323,12 +337,25 @@ pub(super) async fn arm_controls_into(
             armed.gesture_cids.push(cid);
         }
         for &(cid, button) in &spec.divert_gesture_buttons {
-            if let Some(control) = controls.iter().find(|c| c.cid == cid)
-                && control.is_divertable()
-                && control.supports_raw_xy()
-            {
+            let Some(control) = controls.iter().find(|c| c.cid == cid && c.is_divertable()) else {
+                continue;
+            };
+            if control.supports_raw_xy() {
                 arm_reprog_control(&rc, cid, PointerDivert::RawXy, &mut armed.reporting).await?;
                 armed.gesture_button_cids.push((cid, button));
+            } else if pointer_travel::available() {
+                // DPI/ModeShift never reaches the OS hook, so without raw XY
+                // its swipes can only follow the cursor. Middle, Back and
+                // Forward would reach it, but another program's mouse hook can
+                // swallow them first, so the device session owns them too.
+                info!(
+                    cid = format_args!("{cid:#06x}"),
+                    ?button,
+                    "gesture button reports no raw XY — its swipes follow the cursor"
+                );
+                arm_reprog_control(&rc, cid, PointerDivert::Plain, &mut armed.reporting).await?;
+                armed.gesture_button_cids.push((cid, button));
+                armed.motionless_cids.push(cid);
             }
         }
         for &cid in &reprog_controls::DPI_MODE_SHIFT_CIDS {
@@ -337,10 +364,10 @@ pub(super) async fn arm_controls_into(
                 .iter()
                 .any(|&(gesture_cid, button)| gesture_cid == cid && button == ButtonId::DpiToggle);
             if gesture_requested {
-                // The raw-XY loop above owns a supported control. An
-                // unsupported one must stay native: plain-diverting it while
-                // dispatch still expects gesture events would swallow both
-                // the configured click and the firmware action.
+                // The loop above owns a control it could arm. Any other must
+                // stay native: plain-diverting it while dispatch still
+                // expects gesture events would swallow both the configured
+                // click and the firmware action.
                 continue;
             }
             if controls.iter().any(|c| c.cid == cid && c.is_divertable()) {

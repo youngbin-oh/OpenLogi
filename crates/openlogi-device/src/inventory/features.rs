@@ -34,6 +34,7 @@ use tracing::debug;
 
 use crate::host_lock::ReceiverRegisterPhase;
 use crate::reprog_controls::{BACK_CIDS, DPI_MODE_SHIFT_CIDS, FORWARD_CIDS};
+use crate::session::gesture::pointer_travel;
 use crate::write::{force_button_is_changeable, panel_button};
 
 use super::events::{EventFeatureIndices, EventSubscriptionHandle};
@@ -787,9 +788,11 @@ async fn probe_extra_capabilities(
             haptic_panel |= probe_haptic_controls
                 && info.cid == control_ids::HAPTIC_PANEL
                 && info.flags.is_divertable();
+            // Without raw XY the control's swipes can still follow the OS
+            // cursor, where this process can read it.
             dpi_gestures |= DPI_MODE_SHIFT_CIDS.contains(&info.cid.0)
                 && info.flags.is_divertable()
-                && info.flags.supports_raw_xy();
+                && (info.flags.supports_raw_xy() || pointer_travel::available());
             // The same Back/Forward families arming diverts.
             virtual_thumbwheel |= (BACK_CIDS.contains(&info.cid.0)
                 || FORWARD_CIDS.contains(&info.cid.0))

@@ -53,6 +53,12 @@ mod virtual_keyboard;
 use openlogi_core::config::Config;
 use tracing::{info, warn};
 
+/// The OS cursor position, for swipes on a control without raw XY. `None`
+/// where the session cannot read it, such as native Wayland.
+fn pointer_position() -> Option<(f64, f64)> {
+    openlogi_hook::cursor_position().map(|position| (position.x, position.y))
+}
+
 fn main() {
     // A probe instance answers and leaves before any agent machinery — log,
     // singleton lock, devices — starts.
@@ -61,6 +67,10 @@ fn main() {
         return;
     }
     logging::init();
+    // A gesture control without raw XY (the first-generation MX Master's
+    // gesture and ModeShift buttons) takes its swipe travel from the cursor.
+    // Registered before any device is probed or armed.
+    openlogi_hid::set_pointer_position_source(pointer_position);
 
     // Single-instance guard: the agent owns all device I/O, the CGEventTap, and
     // the IPC socket, so a second agent must never start — launchd's KeepAlive
